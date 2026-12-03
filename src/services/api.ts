@@ -1,4 +1,18 @@
+import {GoogleGenAI, Type} from '@google/genai';
 import type {OrlandoSearchResult, PriceTagReadResult} from '../types/shopping';
+
+const GEMINI_MODEL = 'gemini-2.5-flash';
+const MAX_RETRIES = 3;
+const RETRY_DELAY_MS = 2000;
+
+const ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/heic',
+  'image/heif',
+]);
 
 export class ApiRequestError extends Error {
   readonly detail?: string;
@@ -10,85 +24,380 @@ export class ApiRequestError extends Error {
   }
 }
 
-export async function searchOrlandoBestPrice(query: string): Promise<OrlandoSearchResult> {
-  let response: Response;
-  try {
-    response = await fetch('/api/search-orlando', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({query}),
-    });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
+function resolveClientApiKey(): string {
+  const apiKey = import.meta.env.VITE_GEMINI_API_KEY || process.env.GEMINI_API_KEY || '';
+  return String(apiKey).trim();
+}
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = resolveClientApiKey();
+  if (!apiKey) {
     throw new ApiRequestError(
-      'No pudimos conectarnos con el servidor del buscador. Revisá tu conexión y probá de nuevo.',
-      `Network error: ${detail}`
+      'Falta configurar la clave de Gemini API (VITE_GEMINI_API_KEY en Vercel o GEMINI_API_KEY en AI Studio).',
+      'MISSING_API_KEY: import.meta.env.VITE_GEMINI_API_KEY y process.env.GEMINI_API_KEY están vacías.'
     );
   }
+  return new GoogleGenAI({apiKey});
+}
 
-  const rawBody = await response.text();
-  let data: {error?: string; detail?: string} = {};
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractTechnicalDetail(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = raw.replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[API_KEY]');
   try {
-    data = rawBody ? (JSON.parse(rawBody) as {error?: string; detail?: string}) : {};
+    const jsonStart = redacted.indexOf('{');
+    if (jsonStart !== -1) {
+      const parsed = JSON.parse(redacted.slice(jsonStart)) as {
+        error?: {code?: number; status?: string; message?: string};
+      };
+      if (parsed?.error) {
+        const parts = [
+          parsed.error.code ? `HTTP ${parsed.error.code}` : '',
+          parsed.error.status || '',
+          parsed.error.message || '',
+        ].filter(Boolean);
+        if (parts.length > 0) {
+          return parts.join(' · ').slice(0, 260);
+        }
+      }
+    }
   } catch {
-    data = {};
+    // fallback to trimmed raw text
+  }
+  return redacted.slice(0, 260);
+}
+
+function isRetryableOverloadError(err: unknown): boolean {
+  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    raw.includes('503') ||
+    raw.includes('unavailable') ||
+    raw.includes('overloaded') ||
+    raw.includes('high demand') ||
+    raw.includes('502') ||
+    raw.includes('504') ||
+    raw.includes('failed to fetch') ||
+    raw.includes('networkerror')
+  );
+}
+
+function toFriendlyApiError(err: unknown, fallbackMessage: string): ApiRequestError {
+  if (err instanceof ApiRequestError) return err;
+
+  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const detail = extractTechnicalDetail(err);
+
+  if (
+    raw.includes('api_key_invalid') ||
+    raw.includes('api key not valid') ||
+    raw.includes('permission_denied') ||
+    raw.includes('403')
+  ) {
+    return new ApiRequestError(
+      'La clave de Gemini API no es válida o no tiene permisos para este dominio.',
+      detail
+    );
+  }
+  if (raw.includes('resource_exhausted') || raw.includes('429') || raw.includes('quota')) {
+    return new ApiRequestError(
+      'Se alcanzó el límite de consultas de la API de Gemini. Probá de nuevo en un minuto.',
+      detail
+    );
+  }
+  if (raw.includes('404') || raw.includes('not_found')) {
+    return new ApiRequestError(
+      `El modelo ${GEMINI_MODEL} no está habilitado para esta clave de API.`,
+      detail
+    );
+  }
+  if (isRetryableOverloadError(err)) {
+    return new ApiRequestError(
+      'El servicio de Gemini está saturado en este momento. Probá de nuevo en unos segundos.',
+      detail
+    );
+  }
+  return new ApiRequestError(fallbackMessage, detail);
+}
+
+async function generateWithRetry(
+  ai: GoogleGenAI,
+  request: {
+    contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
+    config: NonNullable<Parameters<GoogleGenAI['models']['generateContent']>[0]['config']>;
+  }
+) {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: request.contents,
+        config: request.config,
+      });
+
+      const text = (response.text ?? '').trim();
+      if (!text) {
+        throw new Error('503 UNAVAILABLE: Respuesta vacía de Gemini.');
+      }
+      return response;
+    } catch (err) {
+      lastError = err;
+      if (attempt < MAX_RETRIES && isRetryableOverloadError(err)) {
+        await sleep(RETRY_DELAY_MS);
+        continue;
+      }
+      throw err;
+    }
   }
 
-  if (!response.ok) {
-    const message =
-      typeof data.error === 'string' && data.error.trim().length > 0
-        ? data.error
-        : 'No pudimos completar la búsqueda en Orlando.';
-    const detail =
-      typeof data.detail === 'string' && data.detail.trim().length > 0
-        ? data.detail
-        : `HTTP ${response.status} ${response.statusText}${rawBody ? ` · ${rawBody.slice(0, 140)}` : ''}`;
-    throw new ApiRequestError(message, detail);
+  throw lastError;
+}
+
+export async function searchOrlandoBestPrice(query: string): Promise<OrlandoSearchResult> {
+  const trimmed = query.trim();
+  if (!trimmed || trimmed.length < 2) {
+    throw new ApiRequestError('Escribí el producto que querés buscar en Orlando.');
   }
 
-  return data as unknown as OrlandoSearchResult;
+  try {
+    const ai = getAiClient();
+
+    const systemInstruction = `Sos el asistente experto en compras en Orlando, Florida, para "Compras Orlando - Grupo Lore" (Lore, Tía Celia, Rena y Máximo).
+Hablá siempre en español rioplatense claro, práctico y cercano ("conviene", "buscá", "te ahorrás", "llevate").
+
+Reglas estrictas de evaluación multi-outlet en Orlando:
+1. NUNCA te limites a un solo centro comercial. Evaluá todas las opciones reales de Orlando según el producto:
+   - Ropa, zapatillas, botines y accesorios: compará entre Orlando International Premium Outlets (destacando Nike Clearance Store y tiendas deportivas grandes), Orlando Vineland Premium Outlets, Lake Buena Vista Factory Stores (ideal para ofertas tranquilas sin multitudes y buenos descuentos en Gap, Nike, Reebok, Levi's, Tommy) y tiendas off-price como Ross Dress for Less, Marshalls y TJ Maxx.
+   - Tecnología (iPhone liberados/Unlocked, Apple Watch, AirPods, iPad, MacBook, notebooks HP/Lenovo/Dell, periféricos): compará precios oficiales de Apple Store (Florida Mall / Mall at Millenia) y ofertas o equipos Open-Box certificados en Best Buy y Best Buy Outlet de Orlando.
+2. Todos los precios estimados en USD que devuelvas deben ser SIN impuestos (sin el 6,5% de Sales Tax de Orange County), ya que la app calcula y muestra automáticamente el +6,5% de tax.
+3. Mapeá cada recomendación a uno de estos 5 outletId exactos:
+   - "international" (Orlando International Premium Outlets)
+   - "vineland" (Orlando Vineland Premium Outlets)
+   - "lake_buena_vista" (Lake Buena Vista Factory Stores)
+   - "ross_marshalls" (Ross / Marshalls / TJ Maxx)
+   - "bestbuy_apple" (Best Buy / Best Buy Outlet / Apple Store)
+4. Sé realista con los precios actuales de mercado en Orlando en USD y brindá un consejo práctico concreto para conseguir mejor precio (Open-Box, pared de clearance, cuponera VIP Simon, horarios menos concurridos).
+5. SIEMPRE incluí en "recommendedModels" entre 3 y 4 modelos concretos y reales disponibles hoy en el mercado de Estados Unidos/Orlando que coincidan con la búsqueda (con su nombre exacto de modelo/versión, una descripción técnica breve y útil —por ej. procesador/RAM/almacenamiento/pantalla en tecnología, o línea/material/amortiguación/tipo de tapones/calce en calzado y ropa—, precio estimado real en USD SIN impuestos y tienda donde se consigue mejor).`;
+
+    const response = await generateWithRetry(ai, {
+      contents: `Producto buscado en Orlando: "${trimmed}". Recomendá dónde conviene buscarlo primero para conseguir el mejor precio, listá obligatoriamente 3 o 4 modelos concretos disponibles en el mercado con su nombre exacto, características técnicas cortas y precio estimado en USD sin impuestos, más 2 a 3 alternativas en otros outlets/tiendas de Orlando.`,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            productName: {
+              type: Type.STRING,
+              description: 'Nombre claro y prolijo del producto buscado.',
+            },
+            category: {
+              type: Type.STRING,
+              description: 'Una de: ropa_calzado, apple, notebooks, accesorios',
+            },
+            bestOutletId: {
+              type: Type.STRING,
+              description:
+                'Exactamente uno de: international, vineland, lake_buena_vista, ross_marshalls, bestbuy_apple',
+            },
+            bestStoreName: {
+              type: Type.STRING,
+              description:
+                'Tienda y shopping específico recomendado primero (ej: Nike Clearance Store — International Premium Outlets).',
+            },
+            whyBest: {
+              type: Type.STRING,
+              description:
+                'Explicación clara en español rioplatense (2 a 3 oraciones) de por qué conviene ir primero ahí.',
+            },
+            estimatedPriceUsd: {
+              type: Type.NUMBER,
+              description: 'Precio promedio estimado en USD sin tax.',
+            },
+            priceRangeMinUsd: {
+              type: Type.NUMBER,
+              description: 'Precio mínimo típico en oferta/clearance/Open-Box en USD sin tax.',
+            },
+            priceRangeMaxUsd: {
+              type: Type.NUMBER,
+              description: 'Precio habitual alto en USD sin tax.',
+            },
+            openBoxOrDealTip: {
+              type: Type.STRING,
+              description:
+                'Consejo práctico para ahorrar más en Orlando (cuponera, pared de liquidación, Open-Box, horarios).',
+            },
+            recommendedModels: {
+              type: Type.ARRAY,
+              description:
+                'Lista obligatoria de 3 a 4 modelos concretos reales disponibles en el mercado con nombre exacto, características técnicas breves y precio USD sin impuestos.',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  modelName: {
+                    type: Type.STRING,
+                    description:
+                      'Nombre exacto y concreto del modelo (ej: Lenovo IdeaPad Slim 5 14", Nike Mercurial Vapor 16 Academy, iPhone 16 Pro 256GB Unlocked).',
+                  },
+                  specsSummary: {
+                    type: Type.STRING,
+                    description:
+                      'Descripción corta de sus características técnicas clave en español rioplatense.',
+                  },
+                  estimatedPriceUsd: {
+                    type: Type.NUMBER,
+                    description: 'Precio estimado real de este modelo en USD SIN impuestos.',
+                  },
+                  recommendedStore: {
+                    type: Type.STRING,
+                    description:
+                      'Tienda o sección puntual en Orlando donde conviene buscar este modelo.',
+                  },
+                },
+                required: ['modelName', 'specsSummary', 'estimatedPriceUsd', 'recommendedStore'],
+              },
+            },
+            alternatives: {
+              type: Type.ARRAY,
+              description: 'Entre 2 y 3 opciones alternativas en otros shoppings o tiendas de Orlando.',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  outletId: {
+                    type: Type.STRING,
+                    description:
+                      'Exactamente uno de: international, vineland, lake_buena_vista, ross_marshalls, bestbuy_apple',
+                  },
+                  storeName: {
+                    type: Type.STRING,
+                    description: 'Nombre de la tienda y shopping alternativo.',
+                  },
+                  estimatedPriceUsd: {
+                    type: Type.NUMBER,
+                    description: 'Precio promedio estimado en USD sin tax en ese lugar.',
+                  },
+                  note: {
+                    type: Type.STRING,
+                    description: 'Breve motivo por el cual conviene como alternativa.',
+                  },
+                },
+                required: ['outletId', 'storeName', 'estimatedPriceUsd', 'note'],
+              },
+            },
+          },
+          required: [
+            'productName',
+            'category',
+            'bestOutletId',
+            'bestStoreName',
+            'whyBest',
+            'estimatedPriceUsd',
+            'priceRangeMinUsd',
+            'priceRangeMaxUsd',
+            'openBoxOrDealTip',
+            'recommendedModels',
+            'alternatives',
+          ],
+        },
+      },
+    });
+
+    const rawText = (response.text ?? '').trim();
+    return JSON.parse(rawText) as OrlandoSearchResult;
+  } catch (err) {
+    throw toFriendlyApiError(err, 'No pudimos completar la búsqueda en Orlando.');
+  }
 }
 
 export async function readPriceTagImage(
   imageBase64: string,
   mimeType: string
 ): Promise<PriceTagReadResult> {
-  let response: Response;
+  if (!imageBase64.trim()) {
+    throw new ApiRequestError('No se recibió la foto de la etiqueta.');
+  }
+
+  const normalizedMime = ALLOWED_MIME_TYPES.has(mimeType.toLowerCase())
+    ? mimeType.toLowerCase()
+    : 'image/jpeg';
+
   try {
-    response = await fetch('/api/read-price-tag', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({imageBase64, mimeType}),
+    const ai = getAiClient();
+
+    const response = await generateWithRetry(ai, {
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: normalizedMime,
+              data: imageBase64,
+            },
+          },
+          {
+            text: `Analizá esta foto de una etiqueta de precio o cartel de tienda en Estados Unidos (Orlando).
+Extraé:
+1. El precio principal a pagar en USD (si hay precio tachado y precio rebajado/clearance en sticker naranja o rojo, tomá el precio rebajado actual como detectedPriceUsd). Si no se ve ningún número de precio, devolvé 0.
+2. Si la etiqueta o cartel dice un descuento porcentual adicional para aplicar en caja (ej. "Extra 20% off", "30% off", "40% off"), indicá el número entero más cercano (0, 15, 20, 30, 40 o 50). Si ya está aplicado en el precio final del sticker o no hay descuento extra, devolvé 0.
+3. Qué producto o marca se alcanza a leer (en español rioplatense corto).
+4. Qué tienda se identifica si aparece (ej: Nike, Gap, Ross, Marshalls, Best Buy, Apple, Tommy, etc.).
+5. Una nota cortita en español rioplatense explicando qué se leyó.`,
+          },
+        ],
+      },
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            detectedPriceUsd: {
+              type: Type.NUMBER,
+              description: 'Precio base detectado en USD (0 si no se pudo leer).',
+            },
+            detectedDiscountPercent: {
+              type: Type.NUMBER,
+              description: 'Porcentaje de descuento adicional visible (0 si no aplica).',
+            },
+            productGuess: {
+              type: Type.STRING,
+              description: 'Nombre o descripción corta del producto leído.',
+            },
+            storeGuess: {
+              type: Type.STRING,
+              description: 'Marca o tienda detectada, o vacío.',
+            },
+            confidence: {
+              type: Type.STRING,
+              description: 'Una de: alta, media, baja',
+            },
+            notes: {
+              type: Type.STRING,
+              description: 'Resumen breve en español rioplatense de lo leído en la etiqueta.',
+            },
+          },
+          required: [
+            'detectedPriceUsd',
+            'detectedDiscountPercent',
+            'productGuess',
+            'storeGuess',
+            'confidence',
+            'notes',
+          ],
+        },
+      },
     });
+
+    const rawText = (response.text ?? '').trim();
+    return JSON.parse(rawText) as PriceTagReadResult;
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new ApiRequestError(
-      'No pudimos enviar la foto en este momento. Probá de nuevo o cargá el precio a mano.',
-      `Network error: ${detail}`
+    throw toFriendlyApiError(
+      err,
+      'No pudimos leer la etiqueta de precio. Probá sacar otra foto o cargalo a mano.'
     );
   }
-
-  const rawBody = await response.text();
-  let data: {error?: string; detail?: string} = {};
-  try {
-    data = rawBody ? (JSON.parse(rawBody) as {error?: string; detail?: string}) : {};
-  } catch {
-    data = {};
-  }
-
-  if (!response.ok) {
-    const message =
-      typeof data.error === 'string' && data.error.trim().length > 0
-        ? data.error
-        : 'No pudimos leer la etiqueta de precio. Probá sacar otra foto o cargalo a mano.';
-    const detail =
-      typeof data.detail === 'string' && data.detail.trim().length > 0
-        ? data.detail
-        : `HTTP ${response.status} ${response.statusText}${rawBody ? ` · ${rawBody.slice(0, 140)}` : ''}`;
-    throw new ApiRequestError(message, detail);
-  }
-
-  return data as unknown as PriceTagReadResult;
 }
 
 export function compressImageFileToBase64(file: File, maxDimension = 1280): Promise<{
