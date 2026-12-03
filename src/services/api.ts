@@ -1,8 +1,10 @@
 import {GoogleGenAI, Type} from '@google/genai';
 import type {OrlandoSearchResult, PriceTagReadResult} from '../types/shopping';
 
-const GEMINI_MODEL = 'gemini-2.5-flash';
-const MAX_RETRIES = 3;
+const PRIMARY_GEMINI_MODEL = 'gemini-3-flash-preview';
+const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite-preview';
+const GEMINI_MODELS = [PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL] as const;
+const MAX_RETRIES_PER_MODEL = 2;
 const RETRY_DELAY_MS = 2000;
 
 const ALLOWED_MIME_TYPES = new Set([
@@ -84,18 +86,23 @@ function isRetryableOverloadError(err: unknown): boolean {
   );
 }
 
+function isAuthError(err: unknown): boolean {
+  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    raw.includes('api_key_invalid') ||
+    raw.includes('api key not valid') ||
+    raw.includes('permission_denied') ||
+    raw.includes('403')
+  );
+}
+
 function toFriendlyApiError(err: unknown, fallbackMessage: string): ApiRequestError {
   if (err instanceof ApiRequestError) return err;
 
   const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
   const detail = extractTechnicalDetail(err);
 
-  if (
-    raw.includes('api_key_invalid') ||
-    raw.includes('api key not valid') ||
-    raw.includes('permission_denied') ||
-    raw.includes('403')
-  ) {
+  if (isAuthError(err)) {
     return new ApiRequestError(
       'La clave de Gemini API no es válida o no tiene permisos para este dominio.',
       detail
@@ -109,7 +116,7 @@ function toFriendlyApiError(err: unknown, fallbackMessage: string): ApiRequestEr
   }
   if (raw.includes('404') || raw.includes('not_found')) {
     return new ApiRequestError(
-      `El modelo ${GEMINI_MODEL} no está habilitado para esta clave de API.`,
+      `Ninguno de los modelos configurados (${PRIMARY_GEMINI_MODEL} / ${FALLBACK_GEMINI_MODEL}) está habilitado para esta clave de API.`,
       detail
     );
   }
@@ -131,26 +138,32 @@ async function generateWithRetry(
 ) {
   let lastError: unknown;
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: request.contents,
-        config: request.config,
-      });
+  for (const model of GEMINI_MODELS) {
+    for (let attempt = 0; attempt <= MAX_RETRIES_PER_MODEL; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: request.contents,
+          config: request.config,
+        });
 
-      const text = (response.text ?? '').trim();
-      if (!text) {
-        throw new Error('503 UNAVAILABLE: Respuesta vacía de Gemini.');
+        const text = (response.text ?? '').trim();
+        if (!text) {
+          throw new Error('503 UNAVAILABLE: Respuesta vacía de Gemini.');
+        }
+        return response;
+      } catch (err) {
+        lastError = err;
+        if (isAuthError(err)) {
+          throw err;
+        }
+        if (attempt < MAX_RETRIES_PER_MODEL && isRetryableOverloadError(err)) {
+          await sleep(RETRY_DELAY_MS);
+          continue;
+        }
+        // Si falla este modelo (404, 429, 503 persistente u otro error), pasar al modelo de respaldo
+        break;
       }
-      return response;
-    } catch (err) {
-      lastError = err;
-      if (attempt < MAX_RETRIES && isRetryableOverloadError(err)) {
-        await sleep(RETRY_DELAY_MS);
-        continue;
-      }
-      throw err;
     }
   }
 
