@@ -1,5 +1,15 @@
 import type {OrlandoSearchResult, PriceTagReadResult} from '../types/shopping';
 
+export class ApiRequestError extends Error {
+  readonly detail?: string;
+
+  constructor(message: string, detail?: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.detail = detail;
+  }
+}
+
 export async function searchOrlandoBestPrice(query: string): Promise<OrlandoSearchResult> {
   let response: Response;
   try {
@@ -8,22 +18,35 @@ export async function searchOrlandoBestPrice(query: string): Promise<OrlandoSear
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({query}),
     });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ApiRequestError(
+      'No pudimos conectarnos con el servidor del buscador. Revisá tu conexión y probá de nuevo.',
+      `Network error: ${detail}`
+    );
+  }
+
+  const rawBody = await response.text();
+  let data: {error?: string; detail?: string} = {};
+  try {
+    data = rawBody ? (JSON.parse(rawBody) as {error?: string; detail?: string}) : {};
   } catch {
-    throw new Error(
-      'No pudimos conectarnos con el buscador. Revisá tu conexión y probá de nuevo en unos segundos.'
-    );
+    data = {};
   }
 
-  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(
-      typeof data?.error === 'string' && !data.error.includes('{')
+    const message =
+      typeof data.error === 'string' && data.error.trim().length > 0
         ? data.error
-        : 'El buscador está con mucha demanda en este momento. Probá tocar Buscar de nuevo en unos segundos.'
-    );
+        : 'No pudimos completar la búsqueda en Orlando.';
+    const detail =
+      typeof data.detail === 'string' && data.detail.trim().length > 0
+        ? data.detail
+        : `HTTP ${response.status} ${response.statusText}${rawBody ? ` · ${rawBody.slice(0, 140)}` : ''}`;
+    throw new ApiRequestError(message, detail);
   }
 
-  return data as OrlandoSearchResult;
+  return data as unknown as OrlandoSearchResult;
 }
 
 export async function readPriceTagImage(
@@ -37,22 +60,35 @@ export async function readPriceTagImage(
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({imageBase64, mimeType}),
     });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ApiRequestError(
+      'No pudimos enviar la foto en este momento. Probá de nuevo o cargá el precio a mano.',
+      `Network error: ${detail}`
+    );
+  }
+
+  const rawBody = await response.text();
+  let data: {error?: string; detail?: string} = {};
+  try {
+    data = rawBody ? (JSON.parse(rawBody) as {error?: string; detail?: string}) : {};
   } catch {
-    throw new Error(
-      'No pudimos enviar la foto en este momento. Probá de nuevo o cargá el precio a mano.'
-    );
+    data = {};
   }
 
-  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(
-      typeof data?.error === 'string' && !data.error.includes('{')
+    const message =
+      typeof data.error === 'string' && data.error.trim().length > 0
         ? data.error
-        : 'No pudimos leer la etiqueta de precio. Probá sacar otra foto o cargalo a mano.'
-    );
+        : 'No pudimos leer la etiqueta de precio. Probá sacar otra foto o cargalo a mano.';
+    const detail =
+      typeof data.detail === 'string' && data.detail.trim().length > 0
+        ? data.detail
+        : `HTTP ${response.status} ${response.statusText}${rawBody ? ` · ${rawBody.slice(0, 140)}` : ''}`;
+    throw new ApiRequestError(message, detail);
   }
 
-  return data as PriceTagReadResult;
+  return data as unknown as PriceTagReadResult;
 }
 
 export function compressImageFileToBase64(file: File, maxDimension = 1280): Promise<{

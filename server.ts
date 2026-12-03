@@ -4,10 +4,14 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import {fileURLToPath} from 'url';
-import {GoogleGenAI, ThinkingLevel, Type} from '@google/genai';
+import {GoogleGenAI, Type} from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const MAX_RETRIES = 3;
+const RETRY_DELAY_MS = 2000;
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -18,11 +22,20 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/heif',
 ]);
 
+function resolveServerApiKey(): string {
+  return (
+    process.env.GEMINI_API_KEY ||
+    process.env.VITE_GEMINI_API_KEY ||
+    process.env.API_KEY ||
+    ''
+  ).trim();
+}
+
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = resolveServerApiKey();
   if (!apiKey) {
     throw new Error(
-      'Falta configurar GEMINI_API_KEY en el servidor (panel Settings > Secrets).'
+      'MISSING_API_KEY: No se encontró GEMINI_API_KEY ni VITE_GEMINI_API_KEY en el entorno del servidor.'
     );
   }
   return new GoogleGenAI({
@@ -35,44 +48,52 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-const GEMINI_MODEL_FALLBACKS = [
-  'gemini-2.5-flash',
-  'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen',
-] as const;
-
-const MAX_RETRIES = 3;
-const RETRY_DELAY_MS = 2000;
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isTransientOrOverloadError(err: unknown): boolean {
+function extractTechnicalDetail(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = raw.replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[API_KEY]');
+  try {
+    const jsonStart = redacted.indexOf('{');
+    if (jsonStart !== -1) {
+      const parsed = JSON.parse(redacted.slice(jsonStart)) as {
+        error?: {code?: number; status?: string; message?: string};
+      };
+      if (parsed?.error) {
+        const parts = [
+          parsed.error.code ? `HTTP ${parsed.error.code}` : '',
+          parsed.error.status || '',
+          parsed.error.message || '',
+        ].filter(Boolean);
+        if (parts.length > 0) {
+          return parts.join(' · ').slice(0, 260);
+        }
+      }
+    }
+  } catch {
+    // fallback to trimmed raw message
+  }
+  return redacted.slice(0, 260);
+}
+
+function isRetryableOverloadError(err: unknown): boolean {
   const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
     raw.includes('503') ||
     raw.includes('unavailable') ||
     raw.includes('overloaded') ||
     raw.includes('high demand') ||
-    raw.includes('429') ||
-    raw.includes('resource_exhausted') ||
-    raw.includes('500') ||
     raw.includes('502') ||
     raw.includes('504') ||
-    raw.includes('deadline') ||
-    raw.includes('timeout') ||
     raw.includes('fetch failed') ||
-    raw.includes('econnreset')
+    raw.includes('econnreset') ||
+    raw.includes('etimedout')
   );
 }
 
-function isModelNotFoundError(err: unknown): boolean {
-  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return raw.includes('404') || raw.includes('not_found') || raw.includes('is not found');
-}
-
-async function generateWithRetryAndFallback(
+async function generateWithRetry(
   ai: GoogleGenAI,
   request: {
     contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
@@ -82,38 +103,25 @@ async function generateWithRetryAndFallback(
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    const model =
-      GEMINI_MODEL_FALLBACKS[Math.min(attempt, GEMINI_MODEL_FALLBACKS.length - 1)];
-
-    const configForModel =
-      model === 'gemini-4-hydrogen'
-        ? {...request.config, thinkingConfig: {thinkingLevel: ThinkingLevel.LOW}}
-        : request.config;
-
     try {
       const response = await ai.models.generateContent({
-        model,
+        model: GEMINI_MODEL,
         contents: request.contents,
-        config: configForModel,
+        config: request.config,
       });
 
       const text = (response.text ?? '').trim();
       if (!text) {
-        throw new Error('empty_response_503');
+        throw new Error('503 UNAVAILABLE: Respuesta vacía de Gemini.');
       }
       return response;
     } catch (err) {
       lastError = err;
-      const transient = isTransientOrOverloadError(err);
-      const notFound = isModelNotFoundError(err);
-
-      if (attempt < MAX_RETRIES && (transient || notFound)) {
+      if (attempt < MAX_RETRIES && isRetryableOverloadError(err)) {
         console.warn(
-          `Gemini intento ${attempt + 1} con ${model} falló; reintentando con fallback...`
+          `Gemini (${GEMINI_MODEL}) intento ${attempt + 1} devolvió error transitorio; reintentando en ${RETRY_DELAY_MS}ms...`
         );
-        if (transient) {
-          await sleep(RETRY_DELAY_MS);
-        }
+        await sleep(RETRY_DELAY_MS);
         continue;
       }
       throw err;
@@ -123,30 +131,58 @@ async function generateWithRetryAndFallback(
   throw lastError;
 }
 
-function getFriendlyGeminiError(err: unknown): {status: number; message: string} {
+function getFriendlyGeminiError(err: unknown): {
+  status: number;
+  message: string;
+  detail: string;
+} {
   const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const detail = extractTechnicalDetail(err);
+
+  if (raw.includes('missing_api_key')) {
+    return {
+      status: 500,
+      message: 'Falta configurar la clave de Gemini API en el servidor (Settings > Secrets).',
+      detail,
+    };
+  }
   if (
-    raw.includes('gemini_api_key') ||
     raw.includes('api_key_invalid') ||
+    raw.includes('api key not valid') ||
     raw.includes('permission_denied') ||
     raw.includes('403')
   ) {
     return {
       status: 403,
-      message:
-        'No pudimos conectar con el asistente de precios. Revisá la clave de API en Settings > Secrets.',
+      message: 'La clave de Gemini API no es válida o no tiene permisos. Revisala en Settings > Secrets.',
+      detail,
     };
   }
-  if (isTransientOrOverloadError(err)) {
+  if (raw.includes('resource_exhausted') || raw.includes('429') || raw.includes('quota')) {
+    return {
+      status: 429,
+      message: 'Se alcanzó el límite de consultas de la API de Gemini. Probá de nuevo en un minuto.',
+      detail,
+    };
+  }
+  if (raw.includes('404') || raw.includes('not_found')) {
+    return {
+      status: 404,
+      message: `El modelo ${GEMINI_MODEL} no está habilitado para esta clave de API.`,
+      detail,
+    };
+  }
+  if (isRetryableOverloadError(err)) {
     return {
       status: 503,
-      message:
-        'El buscador está con mucha demanda justo ahora. Probá tocar Buscar de nuevo en unos segundos.',
+      message: 'El servicio de Gemini está saturado en este momento. Probá de nuevo en unos segundos.',
+      detail,
     };
   }
   return {
     status: 500,
-    message: 'No pudimos completar la consulta en este momento. Probá nuevamente en unos segundos.',
+    message: 'No pudimos completar la consulta a Gemini en este momento.',
+    detail,
   };
 }
 
@@ -188,10 +224,11 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
    - "lake_buena_vista" (Lake Buena Vista Factory Stores)
    - "ross_marshalls" (Ross / Marshalls / TJ Maxx)
    - "bestbuy_apple" (Best Buy / Best Buy Outlet / Apple Store)
-4. Sé realista con los precios actuales de mercado en Orlando en USD y brindá un consejo práctico concreto para conseguir mejor precio (Open-Box, pared de clearance, cuponera VIP Simon, horarios menos concurridos).`;
+4. Sé realista con los precios actuales de mercado en Orlando en USD y brindá un consejo práctico concreto para conseguir mejor precio (Open-Box, pared de clearance, cuponera VIP Simon, horarios menos concurridos).
+5. SIEMPRE incluí en "recommendedModels" entre 3 y 4 modelos concretos y reales disponibles hoy en el mercado de Estados Unidos/Orlando que coincidan con la búsqueda (con su nombre exacto de modelo/versión, una descripción técnica breve y útil —por ej. procesador/RAM/almacenamiento/pantalla en tecnología, o línea/material/amortiguación/tipo de tapones/calce en calzado y ropa—, precio estimado real en USD SIN impuestos y tienda donde se consigue mejor).`;
 
-      const response = await generateWithRetryAndFallback(ai, {
-        contents: `Producto buscado en Orlando: "${query}". Recomendá dónde conviene buscarlo primero para conseguir el mejor precio, cuánto sale aproximadamente en USD sin impuestos y 2 a 3 alternativas en otros outlets/tiendas de Orlando.`,
+      const response = await generateWithRetry(ai, {
+        contents: `Producto buscado en Orlando: "${query}". Recomendá dónde conviene buscarlo primero para conseguir el mejor precio, listá obligatoriamente 3 o 4 modelos concretos disponibles en el mercado con su nombre exacto, características técnicas cortas y precio estimado en USD sin impuestos, más 2 a 3 alternativas en otros outlets/tiendas de Orlando.`,
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
@@ -238,6 +275,36 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
                 description:
                   'Consejo práctico para ahorrar más en Orlando (cuponera, pared de liquidación, Open-Box, horarios).',
               },
+              recommendedModels: {
+                type: Type.ARRAY,
+                description:
+                  'Lista obligatoria de 3 a 4 modelos concretos reales disponibles en el mercado con nombre exacto, características técnicas breves y precio USD sin impuestos.',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    modelName: {
+                      type: Type.STRING,
+                      description:
+                        'Nombre exacto y concreto del modelo (ej: Lenovo IdeaPad Slim 5 14", Nike Mercurial Vapor 16 Academy, iPhone 16 Pro 256GB Unlocked).',
+                    },
+                    specsSummary: {
+                      type: Type.STRING,
+                      description:
+                        'Descripción corta de sus características técnicas clave en español rioplatense (ej: Ryzen 7 · 16GB RAM · 512GB SSD · Pantalla 14" FHD).',
+                    },
+                    estimatedPriceUsd: {
+                      type: Type.NUMBER,
+                      description: 'Precio estimado real de este modelo en USD SIN impuestos.',
+                    },
+                    recommendedStore: {
+                      type: Type.STRING,
+                      description:
+                        'Tienda o sección puntual en Orlando donde conviene buscar este modelo (ej: Best Buy Open-Box, Nike Clearance, Apple Store).',
+                    },
+                  },
+                  required: ['modelName', 'specsSummary', 'estimatedPriceUsd', 'recommendedStore'],
+                },
+              },
               alternatives: {
                 type: Type.ARRAY,
                 description: 'Entre 2 y 3 opciones alternativas en otros shoppings o tiendas de Orlando.',
@@ -276,6 +343,7 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
               'priceRangeMinUsd',
               'priceRangeMaxUsd',
               'openBoxOrDealTip',
+              'recommendedModels',
               'alternatives',
             ],
           },
@@ -292,8 +360,8 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
       res.json(parsed);
     } catch (err) {
       console.error('Error in /api/search-orlando:', err);
-      const {status, message} = getFriendlyGeminiError(err);
-      res.status(status).json({error: message});
+      const {status, message, detail} = getFriendlyGeminiError(err);
+      res.status(status).json({error: message, detail});
     }
   });
 
@@ -310,7 +378,7 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
 
       const ai = getAiClient();
 
-      const response = await generateWithRetryAndFallback(ai, {
+      const response = await generateWithRetry(ai, {
         contents: {
           parts: [
             {
@@ -382,8 +450,8 @@ Extraé:
       res.json(parsed);
     } catch (err) {
       console.error('Error in /api/read-price-tag:', err);
-      const {status, message} = getFriendlyGeminiError(err);
-      res.status(status).json({error: message});
+      const {status, message, detail} = getFriendlyGeminiError(err);
+      res.status(status).json({error: message, detail});
     }
   });
 

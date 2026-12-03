@@ -96,6 +96,13 @@ export interface SearchAlternative {
   note: string;
 }
 
+export interface RecommendedModel {
+  modelName: string;
+  specsSummary: string;
+  estimatedPriceUsd: number;
+  recommendedStore?: string;
+}
+
 export interface OrlandoSearchResult {
   productName: string;
   category: ProductCategory;
@@ -106,6 +113,7 @@ export interface OrlandoSearchResult {
   priceRangeMinUsd: number;
   priceRangeMaxUsd: number;
   openBoxOrDealTip: string;
+  recommendedModels: RecommendedModel[];
   alternatives: SearchAlternative[];
 }
 

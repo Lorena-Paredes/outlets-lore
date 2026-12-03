@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import {type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState} from 'react';
 import {MEMBER_MAP, MEMBERS, OUTLET_MAP, OUTLETS} from '../data/catalogs';
-import {compressImageFileToBase64, readPriceTagImage} from '../services/api';
+import {ApiRequestError, compressImageFileToBase64, readPriceTagImage} from '../services/api';
 import {calculateOrlandoTotals, formatArs, formatUsd} from '../services/storage';
 import type {MemberId, OutletId, PurchaseRecord, WishlistItem} from '../types/shopping';
 
@@ -52,7 +52,7 @@ export function InStoreCalculatorSection({
   const [scanning, setScanning] = useState(false);
   const [scanPreview, setScanPreview] = useState<string | null>(null);
   const [scanNote, setScanNote] = useState<string | null>(null);
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<{message: string; detail?: string} | null>(null);
   const [savedToast, setSavedToast] = useState(false);
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
@@ -108,11 +108,16 @@ export function InStoreCalculatorSection({
       }
       setScanNote(result.notes || 'Etiqueta analizada con éxito.');
     } catch (err) {
-      setScanError(
-        err instanceof Error
-          ? err.message
-          : 'No pudimos leer el precio de la foto. Ingresalo manualmente.'
-      );
+      if (err instanceof ApiRequestError) {
+        setScanError({message: err.message, detail: err.detail});
+      } else {
+        setScanError({
+          message:
+            err instanceof Error
+              ? err.message
+              : 'No pudimos leer el precio de la foto. Ingresalo manualmente.',
+        });
+      }
     } finally {
       setScanning(false);
     }
@@ -286,7 +291,14 @@ export function InStoreCalculatorSection({
                 className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800"
               >
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
-                <span>{scanError}</span>
+                <div className="min-w-0 space-y-1">
+                  <p className="font-medium">{scanError.message}</p>
+                  {scanError.detail && (
+                    <p className="font-mono text-[10px] leading-snug text-red-700/80 break-words">
+                      Detalle: {scanError.detail}
+                    </p>
+                  )}
+                </div>
               </div>
             )}
           </div>

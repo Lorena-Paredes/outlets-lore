@@ -1,7 +1,7 @@
 import {AlertCircle, ArrowRight, Check, Loader2, MapPin, Plus, Search, Store} from 'lucide-react';
 import {type FormEvent, useState} from 'react';
 import {MEMBERS, OUTLET_MAP} from '../data/catalogs';
-import {searchOrlandoBestPrice} from '../services/api';
+import {ApiRequestError, searchOrlandoBestPrice} from '../services/api';
 import {calculateOrlandoTotals, formatArs, formatUsd} from '../services/storage';
 import type {MemberId, OrlandoSearchResult, OutletId, ProductCategory} from '../types/shopping';
 
@@ -14,6 +14,7 @@ interface SmartSearchSectionProps {
     suggestedStore: string;
     category: ProductCategory;
     estimatedPriceUsd: number;
+    notes?: string;
     tip?: string;
   }) => void;
 }
@@ -30,15 +31,16 @@ const EXAMPLE_QUERIES = [
 export function SmartSearchSection({dolarBlueRate, onAddToWishlist}: SmartSearchSectionProps) {
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{message: string; detail?: string} | null>(null);
   const [result, setResult] = useState<OrlandoSearchResult | null>(null);
+  const [selectedModelIndex, setSelectedModelIndex] = useState<number>(0);
   const [selectedMember, setSelectedMember] = useState<MemberId>('lore');
   const [addedFeedback, setAddedFeedback] = useState(false);
 
   const runSearch = async (searchTerm: string) => {
     const trimmed = searchTerm.trim();
     if (!trimmed) {
-      setError('Escribí qué producto querés buscar en Orlando.');
+      setError({message: 'Escribí qué producto querés buscar en Orlando.'});
       return;
     }
     setLoading(true);
@@ -47,12 +49,18 @@ export function SmartSearchSection({dolarBlueRate, onAddToWishlist}: SmartSearch
     try {
       const data = await searchOrlandoBestPrice(trimmed);
       setResult(data);
+      setSelectedModelIndex(0);
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'No pudimos consultar la sugerencia de precio. Probá otra vez.'
-      );
+      if (err instanceof ApiRequestError) {
+        setError({message: err.message, detail: err.detail});
+      } else {
+        setError({
+          message:
+            err instanceof Error
+              ? err.message
+              : 'No pudimos consultar la sugerencia de precio. Probá otra vez.',
+        });
+      }
     } finally {
       setLoading(false);
     }
@@ -63,26 +71,33 @@ export function SmartSearchSection({dolarBlueRate, onAddToWishlist}: SmartSearch
     void runSearch(query);
   };
 
+  const models = result?.recommendedModels ?? [];
+  const activeModel = models.length > 0 ? models[selectedModelIndex] ?? models[0] : null;
+
   const handleQuickAdd = () => {
     if (!result) return;
     const validOutlet: OutletId = OUTLET_MAP[result.bestOutletId]
       ? result.bestOutletId
       : 'international';
     onAddToWishlist({
-      name: result.productName,
+      name: activeModel ? activeModel.modelName : result.productName,
       memberId: selectedMember,
       outletId: validOutlet,
-      suggestedStore: result.bestStoreName,
+      suggestedStore: activeModel?.recommendedStore || result.bestStoreName,
       category: result.category || 'ropa_calzado',
-      estimatedPriceUsd: result.estimatedPriceUsd,
+      estimatedPriceUsd: activeModel ? activeModel.estimatedPriceUsd : result.estimatedPriceUsd,
+      notes: activeModel ? activeModel.specsSummary : undefined,
       tip: result.openBoxOrDealTip,
     });
     setAddedFeedback(true);
     window.setTimeout(() => setAddedFeedback(false), 2600);
   };
 
+  const activeBasePriceUsd = activeModel
+    ? activeModel.estimatedPriceUsd
+    : result?.estimatedPriceUsd ?? 0;
   const bestTotals = result
-    ? calculateOrlandoTotals(result.estimatedPriceUsd, 0, dolarBlueRate)
+    ? calculateOrlandoTotals(activeBasePriceUsd, 0, dolarBlueRate)
     : null;
 
   return (
@@ -162,7 +177,14 @@ export function SmartSearchSection({dolarBlueRate, onAddToWishlist}: SmartSearch
             className="mt-4 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50/80 p-4 text-sm text-red-800"
           >
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
-            <span>{error}</span>
+            <div className="min-w-0 space-y-1">
+              <p className="font-medium">{error.message}</p>
+              {error.detail && (
+                <p className="font-mono text-[11px] leading-snug text-red-700/80 break-words">
+                  Detalle: {error.detail}
+                </p>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -213,6 +235,88 @@ export function SmartSearchSection({dolarBlueRate, onAddToWishlist}: SmartSearch
                 {result.openBoxOrDealTip}
               </p>
 
+              {/* 3-4 Concrete Selectable Models */}
+              {models.length > 0 && (
+                <div className="border-t border-slate-100 pt-4">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <p className="text-xs font-semibold text-slate-900">
+                      Modelos concretos recomendados (tocá uno para elegirlo)
+                    </p>
+                    <span className="text-xs text-slate-500">
+                      {models.length} opciones
+                    </span>
+                  </div>
+
+                  <div className="mt-3 space-y-2.5" role="radiogroup" aria-label="Elegir modelo concreto">
+                    {models.map((model, index) => {
+                      const isSelected = index === selectedModelIndex;
+                      const modelTotals = calculateOrlandoTotals(
+                        model.estimatedPriceUsd,
+                        0,
+                        dolarBlueRate
+                      );
+                      return (
+                        <button
+                          key={`${model.modelName}-${index}`}
+                          type="button"
+                          role="radio"
+                          aria-checked={isSelected}
+                          onClick={() => {
+                            setSelectedModelIndex(index);
+                            setAddedFeedback(false);
+                          }}
+                          className={`w-full rounded-2xl border p-4 text-left transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'border-orange-500 bg-orange-50/50 ring-1 ring-orange-500'
+                              : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                                    isSelected
+                                      ? 'border-orange-600 bg-orange-600 text-white'
+                                      : 'border-slate-300 bg-white'
+                                  }`}
+                                  aria-hidden="true"
+                                >
+                                  {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
+                                </span>
+                                <h3 className="text-sm font-bold text-slate-950 leading-snug">
+                                  {model.modelName}
+                                </h3>
+                              </div>
+                              <p className="mt-1.5 pl-7 text-xs leading-relaxed text-slate-600">
+                                {model.specsSummary}
+                              </p>
+                              {model.recommendedStore && (
+                                <p className="mt-1 pl-7 text-[11px] font-medium text-orange-700">
+                                  Dónde buscarlo: {model.recommendedStore}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="text-right font-mono tabular-nums shrink-0">
+                              <p className="text-[11px] text-slate-500">
+                                Sin tax: {formatUsd(modelTotals.basePriceUsd)}
+                              </p>
+                              <p className="mt-0.5 text-sm font-bold text-slate-950">
+                                {formatUsd(modelTotals.finalPriceUsd)}
+                              </p>
+                              <p className="text-[10px] font-medium text-teal-700">
+                                con 6,5% tax · {formatArs(modelTotals.finalPriceArs)}
+                              </p>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Alternatives Comparison */}
               {result.alternatives && result.alternatives.length > 0 && (
                 <div className="border-t border-slate-100 pt-4">
@@ -250,14 +354,21 @@ export function SmartSearchSection({dolarBlueRate, onAddToWishlist}: SmartSearch
             </div>
 
             {/* Price Breakdown & Quick Add */}
-            <div className="space-y-5 rounded-2xl bg-slate-50 p-5 lg:col-span-5">
+            <div className="space-y-5 rounded-2xl bg-slate-50 p-5 lg:col-span-5 lg:sticky lg:top-6">
               <div>
                 <p className="text-xs font-semibold text-slate-500">
-                  Cálculo estimado en Orlando (6,5% Sales Tax)
+                  {activeModel
+                    ? 'Modelo elegido · Cálculo con 6,5% Sales Tax'
+                    : 'Cálculo estimado en Orlando (6,5% Sales Tax)'}
                 </p>
+                {activeModel && (
+                  <p className="mt-1.5 text-sm font-bold text-slate-950 leading-snug">
+                    {activeModel.modelName}
+                  </p>
+                )}
                 <div className="mt-3 space-y-2 border-b border-slate-200 pb-3 font-mono text-sm tabular-nums">
                   <div className="flex items-center justify-between text-slate-600">
-                    <span>Precio promedio (sin tax)</span>
+                    <span>Precio estimado (sin tax)</span>
                     <span>{formatUsd(bestTotals.basePriceUsd)}</span>
                   </div>
                   <div className="flex items-center justify-between text-slate-600">
@@ -276,13 +387,13 @@ export function SmartSearchSection({dolarBlueRate, onAddToWishlist}: SmartSearch
                   <span className="font-semibold text-teal-700">{formatArs(bestTotals.finalPriceArs)}</span>
                 </div>
                 <p className="mt-2 font-mono text-xs tabular-nums text-slate-500">
-                  Rango habitual sin tax: {formatUsd(result.priceRangeMinUsd)} a{' '}
+                  Rango general del rubro sin tax: {formatUsd(result.priceRangeMinUsd)} a{' '}
                   {formatUsd(result.priceRangeMaxUsd)}
                 </p>
               </div>
 
               <div className="border-t border-slate-200 pt-4">
-                <p className="text-xs font-semibold text-slate-700">¿Para quién agregamos este producto?</p>
+                <p className="text-xs font-semibold text-slate-700">¿Para quién agregamos este modelo?</p>
                 <div className="mt-2 grid grid-cols-2 gap-2">
                   {MEMBERS.map((member) => {
                     const active = selectedMember === member.id;
@@ -320,7 +431,9 @@ export function SmartSearchSection({dolarBlueRate, onAddToWishlist}: SmartSearch
                   ) : (
                     <>
                       <Plus className="h-4 w-4" aria-hidden="true" />
-                      <span>Agregar a mi lista</span>
+                      <span>
+                        {activeModel ? 'Agregar modelo elegido a mi lista' : 'Agregar a mi lista'}
+                      </span>
                     </>
                   )}
                 </button>

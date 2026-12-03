@@ -1,6 +1,6 @@
 {
   "name": "Compras Orlando - Grupo Lore",
   "description": "Planificador y registro inteligente de compras en outlets y tiendas de tecnología de Orlando para Lore, Tía Celia, Rena y Máximo.",
-  "requestFramePermissions": ["camera"],
+  "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
