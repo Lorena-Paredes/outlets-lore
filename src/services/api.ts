@@ -2,10 +2,10 @@ import {GoogleGenAI, Type} from '@google/genai';
 import type {OrlandoSearchResult, PriceTagReadResult} from '../types/shopping';
 
 const PRIMARY_GEMINI_MODEL = 'gemini-3-flash-preview';
-const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite-preview';
-const GEMINI_MODELS = [PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL] as const;
-const MAX_RETRIES_PER_MODEL = 2;
+const MAX_OVERLOAD_RETRIES = 3;
 const RETRY_DELAY_MS = 2000;
+
+let cachedWorkingModel: string | null = null;
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -31,7 +31,7 @@ function resolveClientApiKey(): string {
   return String(apiKey).trim();
 }
 
-function getAiClient(): GoogleGenAI {
+function getAiClient(): {ai: GoogleGenAI; apiKey: string} {
   const apiKey = resolveClientApiKey();
   if (!apiKey) {
     throw new ApiRequestError(
@@ -39,7 +39,10 @@ function getAiClient(): GoogleGenAI {
       'MISSING_API_KEY: import.meta.env.VITE_GEMINI_API_KEY y process.env.GEMINI_API_KEY están vacías.'
     );
   }
-  return new GoogleGenAI({apiKey});
+  return {
+    ai: new GoogleGenAI({apiKey, apiVersion: 'v1beta'}),
+    apiKey,
+  };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -86,6 +89,11 @@ function isRetryableOverloadError(err: unknown): boolean {
   );
 }
 
+function isNotFoundError(err: unknown): boolean {
+  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return raw.includes('404') || raw.includes('not_found') || raw.includes('is not found');
+}
+
 function isAuthError(err: unknown): boolean {
   const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
@@ -94,6 +102,52 @@ function isAuthError(err: unknown): boolean {
     raw.includes('permission_denied') ||
     raw.includes('403')
   );
+}
+
+interface ListedGeminiModel {
+  name?: string;
+  supportedGenerationMethods?: string[];
+}
+
+async function discoverAvailableFlashModel(
+  apiKey: string,
+  excludedModel?: string
+): Promise<string | null> {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+  );
+  if (!response.ok) {
+    return null;
+  }
+
+  const data = (await response.json()) as {models?: ListedGeminiModel[]};
+  const models = Array.isArray(data.models) ? data.models : [];
+
+  const candidates = models
+    .filter((m) => {
+      const name = (m.name || '').toLowerCase();
+      const methods = Array.isArray(m.supportedGenerationMethods)
+        ? m.supportedGenerationMethods
+        : [];
+      return name.includes('flash') && methods.includes('generateContent');
+    })
+    .map((m) => (m.name || '').replace(/^models\//, ''))
+    .filter((id) => id.length > 0 && id !== excludedModel);
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  // Preferir modelos flash de texto/multimodal general (evitando variantes exclusivas de imagen/audio/tts si hay uno estándar)
+  const generalFlash = candidates.find(
+    (id) =>
+      !id.includes('image') &&
+      !id.includes('tts') &&
+      !id.includes('audio') &&
+      !id.includes('live')
+  );
+
+  return generalFlash ?? candidates[0];
 }
 
 function toFriendlyApiError(err: unknown, fallbackMessage: string): ApiRequestError {
@@ -114,9 +168,9 @@ function toFriendlyApiError(err: unknown, fallbackMessage: string): ApiRequestEr
       detail
     );
   }
-  if (raw.includes('404') || raw.includes('not_found')) {
+  if (isNotFoundError(err)) {
     return new ApiRequestError(
-      `Ninguno de los modelos configurados (${PRIMARY_GEMINI_MODEL} / ${FALLBACK_GEMINI_MODEL}) está habilitado para esta clave de API.`,
+      'No encontramos un modelo Flash habilitado en v1beta para esta clave de API.',
       detail
     );
   }
@@ -129,8 +183,9 @@ function toFriendlyApiError(err: unknown, fallbackMessage: string): ApiRequestEr
   return new ApiRequestError(fallbackMessage, detail);
 }
 
-async function generateWithRetry(
+async function generateWithModelRetry(
   ai: GoogleGenAI,
+  model: string,
   request: {
     contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
     config: NonNullable<Parameters<GoogleGenAI['models']['generateContent']>[0]['config']>;
@@ -138,36 +193,60 @@ async function generateWithRetry(
 ) {
   let lastError: unknown;
 
-  for (const model of GEMINI_MODELS) {
-    for (let attempt = 0; attempt <= MAX_RETRIES_PER_MODEL; attempt++) {
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: request.contents,
-          config: request.config,
-        });
+  for (let attempt = 0; attempt <= MAX_OVERLOAD_RETRIES; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: request.contents,
+        config: request.config,
+      });
 
-        const text = (response.text ?? '').trim();
-        if (!text) {
-          throw new Error('503 UNAVAILABLE: Respuesta vacía de Gemini.');
-        }
-        return response;
-      } catch (err) {
-        lastError = err;
-        if (isAuthError(err)) {
-          throw err;
-        }
-        if (attempt < MAX_RETRIES_PER_MODEL && isRetryableOverloadError(err)) {
-          await sleep(RETRY_DELAY_MS);
-          continue;
-        }
-        // Si falla este modelo (404, 429, 503 persistente u otro error), pasar al modelo de respaldo
-        break;
+      const text = (response.text ?? '').trim();
+      if (!text) {
+        throw new Error('503 UNAVAILABLE: Respuesta vacía de Gemini.');
       }
+      return response;
+    } catch (err) {
+      lastError = err;
+      if (attempt < MAX_OVERLOAD_RETRIES && isRetryableOverloadError(err)) {
+        await sleep(RETRY_DELAY_MS);
+        continue;
+      }
+      throw err;
     }
   }
 
   throw lastError;
+}
+
+async function generateWithAutoDiscovery(
+  request: {
+    contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
+    config: NonNullable<Parameters<GoogleGenAI['models']['generateContent']>[0]['config']>;
+  }
+) {
+  const {ai, apiKey} = getAiClient();
+  const initialModel = cachedWorkingModel || PRIMARY_GEMINI_MODEL;
+
+  try {
+    const response = await generateWithModelRetry(ai, initialModel, request);
+    cachedWorkingModel = initialModel;
+    return response;
+  } catch (err) {
+    if (!isNotFoundError(err)) {
+      throw err;
+    }
+
+    // Si da 404, consultar automáticamente v1beta/models y elegir el primer modelo flash con generateContent
+    const discoveredModel = await discoverAvailableFlashModel(apiKey, initialModel);
+    if (!discoveredModel) {
+      throw err;
+    }
+
+    const fallbackResponse = await generateWithModelRetry(ai, discoveredModel, request);
+    cachedWorkingModel = discoveredModel;
+    return fallbackResponse;
+  }
 }
 
 export async function searchOrlandoBestPrice(query: string): Promise<OrlandoSearchResult> {
@@ -177,8 +256,6 @@ export async function searchOrlandoBestPrice(query: string): Promise<OrlandoSear
   }
 
   try {
-    const ai = getAiClient();
-
     const systemInstruction = `Sos el asistente experto en compras en Orlando, Florida, para "Compras Orlando - Grupo Lore" (Lore, Tía Celia, Rena y Máximo).
 Hablá siempre en español rioplatense claro, práctico y cercano ("conviene", "buscá", "te ahorrás", "llevate").
 
@@ -196,7 +273,7 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
 4. Sé realista con los precios actuales de mercado en Orlando en USD y brindá un consejo práctico concreto para conseguir mejor precio (Open-Box, pared de clearance, cuponera VIP Simon, horarios menos concurridos).
 5. SIEMPRE incluí en "recommendedModels" entre 3 y 4 modelos concretos y reales disponibles hoy en el mercado de Estados Unidos/Orlando que coincidan con la búsqueda (con su nombre exacto de modelo/versión, una descripción técnica breve y útil —por ej. procesador/RAM/almacenamiento/pantalla en tecnología, o línea/material/amortiguación/tipo de tapones/calce en calzado y ropa—, precio estimado real en USD SIN impuestos y tienda donde se consigue mejor).`;
 
-    const response = await generateWithRetry(ai, {
+    const response = await generateWithAutoDiscovery({
       contents: `Producto buscado en Orlando: "${trimmed}". Recomendá dónde conviene buscarlo primero para conseguir el mejor precio, listá obligatoriamente 3 o 4 modelos concretos disponibles en el mercado con su nombre exacto, características técnicas cortas y precio estimado en USD sin impuestos, más 2 a 3 alternativas en otros outlets/tiendas de Orlando.`,
       config: {
         systemInstruction,
@@ -339,9 +416,7 @@ export async function readPriceTagImage(
     : 'image/jpeg';
 
   try {
-    const ai = getAiClient();
-
-    const response = await generateWithRetry(ai, {
+    const response = await generateWithAutoDiscovery({
       contents: {
         parts: [
           {
