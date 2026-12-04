@@ -1,12 +1,21 @@
 import {Calculator, ClipboardList, Compass, DollarSign, Users} from 'lucide-react';
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {GroupProfilesSection} from './components/GroupProfilesSection';
 import {InStoreCalculatorSection} from './components/InStoreCalculatorSection';
 import {OfflineIndicator, PWAInstallButton} from './components/PWAInstallButton';
 import {QuickCatalogsSection} from './components/QuickCatalogsSection';
 import {SmartSearchSection} from './components/SmartSearchSection';
 import {WishlistSection} from './components/WishlistSection';
-import {CATALOG_IMAGES} from './data/catalogs';
+import {CATALOG_IMAGES, ORLANDO_TAX_RATE} from './data/catalogs';
+import {
+  addWishlistItemToCloud,
+  deletePurchaseFromCloud,
+  deleteWishlistItemFromCloud,
+  savePurchaseToCloud,
+  subscribeToGroupState,
+  updateProfileInCloud,
+  updateSettingsInCloud,
+} from './services/firestoreAdapter';
 import {formatArs, formatUsd, getDefaultAppState, shoppingRepository} from './services/storage';
 import type {
   AppDataState,
@@ -27,17 +36,36 @@ export default function App() {
   const [prefillPurchaseItem, setPrefillPurchaseItem] = useState<WishlistItem | null>(null);
   const [blueInput, setBlueInput] = useState<string>(String(getDefaultAppState().settings.dolarBlueRate));
   const [toast, setToast] = useState<string | null>(null);
+  const blueInputRef = useRef<HTMLInputElement | null>(null);
+  const blueSyncTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     let mounted = true;
+    let unsubscribeCloud: (() => void) | null = null;
+
     shoppingRepository.loadState().then((loaded) => {
       if (!mounted) return;
       setState(loaded);
       setBlueInput(String(loaded.settings.dolarBlueRate));
       setHydrated(true);
+
+      unsubscribeCloud = subscribeToGroupState(loaded, (remoteState) => {
+        if (!mounted) return;
+        setState(remoteState);
+        if (document.activeElement !== blueInputRef.current) {
+          setBlueInput(String(remoteState.settings.dolarBlueRate));
+        }
+      });
     });
+
     return () => {
       mounted = false;
+      if (unsubscribeCloud) {
+        unsubscribeCloud();
+      }
+      if (blueSyncTimerRef.current !== null) {
+        window.clearTimeout(blueSyncTimerRef.current);
+      }
     };
   }, []);
 
@@ -57,13 +85,23 @@ export default function App() {
     setBlueInput(rawValue);
     const parsed = Number.parseFloat(rawValue.replace(',', '.'));
     if (Number.isFinite(parsed) && parsed > 0) {
+      const nextRate = Math.round(parsed);
       setState((prev) => ({
         ...prev,
         settings: {
           ...prev.settings,
-          dolarBlueRate: Math.round(parsed),
+          dolarBlueRate: nextRate,
         },
       }));
+      if (blueSyncTimerRef.current !== null) {
+        window.clearTimeout(blueSyncTimerRef.current);
+      }
+      blueSyncTimerRef.current = window.setTimeout(() => {
+        void updateSettingsInCloud({
+          dolarBlueRate: nextRate,
+          salesTaxRate: ORLANDO_TAX_RATE,
+        });
+      }, 500);
     }
   };
 
@@ -94,6 +132,7 @@ export default function App() {
       ...prev,
       wishlist: [newItem, ...prev.wishlist],
     }));
+    void addWishlistItemToCloud(newItem);
     showToast(`Agregado a “Lo que busco”: ${item.name}`);
   };
 
@@ -102,6 +141,7 @@ export default function App() {
       ...prev,
       wishlist: prev.wishlist.filter((item) => item.id !== id),
     }));
+    void deleteWishlistItemFromCloud(id);
   };
 
   const handleStartPurchaseFromItem = (item: WishlistItem) => {
@@ -128,10 +168,15 @@ export default function App() {
           )
         : prev.wishlist,
     }));
+    void savePurchaseToCloud(newPurchase);
     showToast(`Compra guardada: ${newPurchase.itemName}`);
   };
 
   const handleDeletePurchase = (purchaseId: string) => {
+    const linkedWishlistItemIds = state.wishlist
+      .filter((w) => w.purchaseId === purchaseId)
+      .map((w) => w.id);
+
     setState((prev) => ({
       ...prev,
       purchases: prev.purchases.filter((p) => p.id !== purchaseId),
@@ -139,20 +184,23 @@ export default function App() {
         w.purchaseId === purchaseId ? {...w, purchased: false, purchaseId: undefined} : w
       ),
     }));
+    void deletePurchaseFromCloud(purchaseId, linkedWishlistItemIds);
   };
 
   const handleUpdateProfile = (memberId: MemberId, sizes: MemberSizes) => {
+    const updatedProfile = {
+      memberId,
+      sizes,
+      updatedAt: new Date().toISOString(),
+    };
     setState((prev) => ({
       ...prev,
       profiles: {
         ...prev.profiles,
-        [memberId]: {
-          memberId,
-          sizes,
-          updatedAt: new Date().toISOString(),
-        },
+        [memberId]: updatedProfile,
       },
     }));
+    void updateProfileInCloud(updatedProfile);
     showToast('Talles actualizados correctamente');
   };
 
@@ -254,6 +302,7 @@ export default function App() {
                   $
                 </span>
                 <input
+                  ref={blueInputRef}
                   type="number"
                   inputMode="numeric"
                   min="1"
@@ -342,7 +391,7 @@ export default function App() {
       <footer className="mx-auto max-w-7xl border-t border-slate-200/80 px-4 py-6 text-xs text-slate-500 sm:px-6 lg:px-8">
         <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
           <p>Compras Orlando — Grupo Lore (Lore, Tía Celia, Rena y Máximo)</p>
-          <p>Datos guardados localmente · Estructura lista para conectar Firebase Firestore</p>
+          <p>Sincronizado en tiempo real con Firebase Firestore · Respaldo local sin conexión</p>
         </div>
       </footer>
 

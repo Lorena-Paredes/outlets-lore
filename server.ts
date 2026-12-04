@@ -9,9 +9,12 @@ import {GoogleGenAI, Type} from '@google/genai';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const GEMINI_MODEL = 'gemini-3.1-flash-lite';
-const MAX_RETRIES = 3;
+const PRIMARY_GEMINI_MODEL = 'gemini-3-flash-preview';
+const MAX_OVERLOAD_RETRIES = 3;
 const RETRY_DELAY_MS = 2000;
+const MAX_IMAGE_BASE64_LENGTH = 10 * 1024 * 1024; // ~7.5MB decoded
+
+let cachedWorkingModel: string | null = null;
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -23,29 +26,28 @@ const ALLOWED_MIME_TYPES = new Set([
 ]);
 
 function resolveServerApiKey(): string {
-  return (
-    process.env.GEMINI_API_KEY ||
-    process.env.VITE_GEMINI_API_KEY ||
-    process.env.API_KEY ||
-    ''
-  ).trim();
+  return (process.env.GEMINI_API_KEY || '').trim();
 }
 
-function getAiClient(): GoogleGenAI {
+function getAiClient(): {ai: GoogleGenAI; apiKey: string} {
   const apiKey = resolveServerApiKey();
   if (!apiKey) {
     throw new Error(
-      'MISSING_API_KEY: No se encontró GEMINI_API_KEY ni VITE_GEMINI_API_KEY en el entorno del servidor.'
+      'MISSING_API_KEY: No se encontró GEMINI_API_KEY en el entorno del servidor.'
     );
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  return {
+    ai: new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    }),
+    apiKey,
+  };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -93,8 +95,62 @@ function isRetryableOverloadError(err: unknown): boolean {
   );
 }
 
-async function generateWithRetry(
+function isNotFoundError(err: unknown): boolean {
+  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return raw.includes('404') || raw.includes('not_found') || raw.includes('is not found');
+}
+
+interface ListedGeminiModel {
+  name?: string;
+  supportedGenerationMethods?: string[];
+}
+
+async function discoverAvailableFlashModel(
+  apiKey: string,
+  excludedModel?: string
+): Promise<string | null> {
+  const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+    headers: {
+      'x-goog-api-key': apiKey,
+      'User-Agent': 'aistudio-build',
+    },
+  });
+  if (!response.ok) {
+    return null;
+  }
+
+  const data = (await response.json()) as {models?: ListedGeminiModel[]};
+  const models = Array.isArray(data.models) ? data.models : [];
+
+  const candidates = models
+    .filter((m) => {
+      const name = (m.name || '').toLowerCase();
+      const methods = Array.isArray(m.supportedGenerationMethods)
+        ? m.supportedGenerationMethods
+        : [];
+      return name.includes('flash') && methods.includes('generateContent');
+    })
+    .map((m) => (m.name || '').replace(/^models\//, ''))
+    .filter((id) => id.length > 0 && id !== excludedModel);
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const generalFlash = candidates.find(
+    (id) =>
+      !id.includes('image') &&
+      !id.includes('tts') &&
+      !id.includes('audio') &&
+      !id.includes('live')
+  );
+
+  return generalFlash ?? candidates[0];
+}
+
+async function generateWithModelRetry(
   ai: GoogleGenAI,
+  model: string,
   request: {
     contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
     config: NonNullable<Parameters<GoogleGenAI['models']['generateContent']>[0]['config']>;
@@ -102,10 +158,10 @@ async function generateWithRetry(
 ) {
   let lastError: unknown;
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= MAX_OVERLOAD_RETRIES; attempt++) {
     try {
       const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
+        model,
         contents: request.contents,
         config: request.config,
       });
@@ -117,9 +173,9 @@ async function generateWithRetry(
       return response;
     } catch (err) {
       lastError = err;
-      if (attempt < MAX_RETRIES && isRetryableOverloadError(err)) {
+      if (attempt < MAX_OVERLOAD_RETRIES && isRetryableOverloadError(err)) {
         console.warn(
-          `Gemini (${GEMINI_MODEL}) intento ${attempt + 1} devolvió error transitorio; reintentando en ${RETRY_DELAY_MS}ms...`
+          `Gemini (${model}) intento ${attempt + 1} devolvió error transitorio; reintentando en ${RETRY_DELAY_MS}ms...`
         );
         await sleep(RETRY_DELAY_MS);
         continue;
@@ -129,6 +185,35 @@ async function generateWithRetry(
   }
 
   throw lastError;
+}
+
+async function generateWithAutoDiscovery(
+  request: {
+    contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
+    config: NonNullable<Parameters<GoogleGenAI['models']['generateContent']>[0]['config']>;
+  }
+) {
+  const {ai, apiKey} = getAiClient();
+  const initialModel = cachedWorkingModel || PRIMARY_GEMINI_MODEL;
+
+  try {
+    const response = await generateWithModelRetry(ai, initialModel, request);
+    cachedWorkingModel = initialModel;
+    return response;
+  } catch (err) {
+    if (!isNotFoundError(err)) {
+      throw err;
+    }
+
+    const discoveredModel = await discoverAvailableFlashModel(apiKey, initialModel);
+    if (!discoveredModel) {
+      throw err;
+    }
+
+    const fallbackResponse = await generateWithModelRetry(ai, discoveredModel, request);
+    cachedWorkingModel = discoveredModel;
+    return fallbackResponse;
+  }
 }
 
 function getFriendlyGeminiError(err: unknown): {
@@ -165,10 +250,10 @@ function getFriendlyGeminiError(err: unknown): {
       detail,
     };
   }
-  if (raw.includes('404') || raw.includes('not_found')) {
+  if (isNotFoundError(err)) {
     return {
       status: 404,
-      message: `El modelo ${GEMINI_MODEL} no está habilitado para esta clave de API.`,
+      message: 'No encontramos un modelo Flash habilitado en v1beta para esta clave de API.',
       detail,
     };
   }
@@ -208,8 +293,6 @@ async function createServer() {
         return;
       }
 
-      const ai = getAiClient();
-
       const systemInstruction = `Sos el asistente experto en compras en Orlando, Florida, para "Compras Orlando - Grupo Lore" (Lore, Tía Celia, Rena y Máximo).
 Hablá siempre en español rioplatense claro, práctico y cercano ("conviene", "buscá", "te ahorrás", "llevate").
 
@@ -227,7 +310,7 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
 4. Sé realista con los precios actuales de mercado en Orlando en USD y brindá un consejo práctico concreto para conseguir mejor precio (Open-Box, pared de clearance, cuponera VIP Simon, horarios menos concurridos).
 5. SIEMPRE incluí en "recommendedModels" entre 3 y 4 modelos concretos y reales disponibles hoy en el mercado de Estados Unidos/Orlando que coincidan con la búsqueda (con su nombre exacto de modelo/versión, una descripción técnica breve y útil —por ej. procesador/RAM/almacenamiento/pantalla en tecnología, o línea/material/amortiguación/tipo de tapones/calce en calzado y ropa—, precio estimado real en USD SIN impuestos y tienda donde se consigue mejor).`;
 
-      const response = await generateWithRetry(ai, {
+      const response = await generateWithAutoDiscovery({
         contents: `Producto buscado en Orlando: "${query}". Recomendá dónde conviene buscarlo primero para conseguir el mejor precio, listá obligatoriamente 3 o 4 modelos concretos disponibles en el mercado con su nombre exacto, características técnicas cortas y precio estimado en USD sin impuestos, más 2 a 3 alternativas en otros outlets/tiendas de Orlando.`,
         config: {
           systemInstruction,
@@ -290,7 +373,7 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
                     specsSummary: {
                       type: Type.STRING,
                       description:
-                        'Descripción corta de sus características técnicas clave en español rioplatense (ej: Ryzen 7 · 16GB RAM · 512GB SSD · Pantalla 14" FHD).',
+                        'Descripción corta de sus características técnicas clave en español rioplatense.',
                     },
                     estimatedPriceUsd: {
                       type: Type.NUMBER,
@@ -299,7 +382,7 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
                     recommendedStore: {
                       type: Type.STRING,
                       description:
-                        'Tienda o sección puntual en Orlando donde conviene buscar este modelo (ej: Best Buy Open-Box, Nike Clearance, Apple Store).',
+                        'Tienda o sección puntual en Orlando donde conviene buscar este modelo.',
                     },
                   },
                   required: ['modelName', 'specsSummary', 'estimatedPriceUsd', 'recommendedStore'],
@@ -359,7 +442,7 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
       const parsed = JSON.parse(rawText);
       res.json(parsed);
     } catch (err) {
-      console.error('Error in /api/search-orlando:', err);
+      console.error('Error in /api/search-orlando:', extractTechnicalDetail(err));
       const {status, message, detail} = getFriendlyGeminiError(err);
       res.status(status).json({error: message, detail});
     }
@@ -375,10 +458,12 @@ Reglas estrictas de evaluación multi-outlet en Orlando:
         res.status(400).json({error: 'No se recibió la foto de la etiqueta.'});
         return;
       }
+      if (imageBase64.length > MAX_IMAGE_BASE64_LENGTH || !/^[A-Za-z0-9+/=\s]+$/.test(imageBase64)) {
+        res.status(400).json({error: 'La foto no tiene un formato válido o supera el tamaño permitido.'});
+        return;
+      }
 
-      const ai = getAiClient();
-
-      const response = await generateWithRetry(ai, {
+      const response = await generateWithAutoDiscovery({
         contents: {
           parts: [
             {
@@ -449,7 +534,7 @@ Extraé:
       const parsed = JSON.parse(rawText);
       res.json(parsed);
     } catch (err) {
-      console.error('Error in /api/read-price-tag:', err);
+      console.error('Error in /api/read-price-tag:', extractTechnicalDetail(err));
       const {status, message, detail} = getFriendlyGeminiError(err);
       res.status(status).json({error: message, detail});
     }
